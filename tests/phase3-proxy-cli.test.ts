@@ -381,10 +381,11 @@ describe('CLI verify-ledger exit status', () => {
     });
     db.close();
 
-    const tsxBin = path.resolve(process.cwd(), 'node_modules/.bin/tsx');
+    const tsxCli = path.resolve(process.cwd(), 'node_modules/tsx/dist/cli.mjs');
     const cliEntry = path.resolve(process.cwd(), 'src/cli.ts');
 
-    const okRes = await execFileAsync(tsxBin, [
+    const okRes = await execFileAsync(process.execPath, [
+      tsxCli,
       cliEntry,
       'verify-ledger',
       '--db',
@@ -403,7 +404,8 @@ describe('CLI verify-ledger exit status', () => {
 
     let exitCode = 0;
     try {
-      await execFileAsync(tsxBin, [
+      await execFileAsync(process.execPath, [
+        tsxCli,
         cliEntry,
         'verify-ledger',
         '--db',

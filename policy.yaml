@@ -1,4 +1,4 @@
-# scopechain v1.0 runtime policy configuration
+# scopechain v0.1.0 runtime policy configuration
 # All authorization verdicts are computed deterministically from this local file.
 # Untrusted MCP tool annotations (e.g., readOnlyHint, destructiveHint) are ignored.
 version: "1"
@@ -13,6 +13,7 @@ storage:
 # Payload-bound Human-in-the-Loop (HITL) broker settings
 hitl:
   approval_ttl_seconds: 300
+  http_wait_timeout_ms: 25000
   poll_interval_ms: 250
   broker_host: "127.0.0.1"
   broker_port: 4141

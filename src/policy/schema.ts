@@ -29,6 +29,31 @@ export const SqlDialectSchema = z.enum([
   'redshift',
 ]);
 
+export const DEFAULT_DENIED_SQL_FUNCTIONS: readonly string[] = [
+  'pg_read_file',
+  'pg_read_binary_file',
+  'pg_ls_dir',
+  'pg_stat_file',
+  'pg_terminate_backend',
+  'pg_cancel_backend',
+  'pg_reload_conf',
+  'pg_sleep',
+  'pg_start_backup',
+  'pg_stop_backup',
+  'lo_import',
+  'lo_export',
+  'lo_unlink',
+  'dblink',
+  'dblink_exec',
+  'set_config',
+  'pg_advisory_lock',
+];
+
+export const DEFAULT_DENIED_SQL_RELATIONS: readonly string[] = [
+  'pg_stat_activity',
+  'pg_settings',
+];
+
 export const SqlReadonlyConfigSchema = z
   .object({
     argument: z.string().min(1, 'SQL argument name must not be empty').default('query'),
@@ -38,6 +63,12 @@ export const SqlReadonlyConfigSchema = z
       .array(z.string().min(1).transform((s) => s.toLowerCase()))
       .min(1)
       .default(['select']),
+    denied_functions: z
+      .array(z.string().min(1).transform((s) => s.trim().toLowerCase()))
+      .default([...DEFAULT_DENIED_SQL_FUNCTIONS]),
+    denied_relations: z
+      .array(z.string().min(1).transform((s) => s.trim().toLowerCase()))
+      .default([...DEFAULT_DENIED_SQL_RELATIONS]),
   })
   .strict();
 
@@ -165,6 +196,7 @@ export const SlackNotifierConfigSchema = z
 export const HitlConfigSchema = z
   .object({
     approval_ttl_seconds: z.number().int().min(5).max(86_400).default(300),
+    http_wait_timeout_ms: z.number().int().min(100).max(300_000).default(25_000),
     poll_interval_ms: z.number().int().min(50).max(10_000).default(250),
     broker_host: z.string().min(1).default('127.0.0.1'),
     broker_port: z.number().int().min(0).max(65_535).default(4141),
@@ -202,6 +234,7 @@ export const PolicyConfigSchema = z
     }),
     hitl: HitlConfigSchema.default({
       approval_ttl_seconds: 300,
+      http_wait_timeout_ms: 25_000,
       poll_interval_ms: 250,
       broker_host: '127.0.0.1',
       broker_port: 4141,

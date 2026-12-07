@@ -16,6 +16,7 @@ import {
   TerminalHitlNotifier,
 } from '../../src/hitl/index.js';
 import {
+  loadOrGenerateBrokerToken,
   loadOrGenerateEd25519KeyPair,
   ReceiptLedger,
 } from '../../src/ledger/index.js';
@@ -86,18 +87,20 @@ async function runDemo(): Promise<void> {
   const policyPath = path.resolve(process.cwd(), 'policy.yaml');
 
   console.log('========================================================================');
-  console.log('  scopechain v1.0 — 30-Second Prompt-Injection Attack Demo');
+  console.log('  scopechain v0.1.0 — 30-Second Prompt-Injection Attack Demo');
   console.log('========================================================================');
 
   const policy = loadPolicyFile(policyPath);
   const db = openScopechainDatabase(dbPath);
   const keyPair = loadOrGenerateEd25519KeyPair(keysDir);
+  const brokerToken = loadOrGenerateBrokerToken(keysDir);
   const ledger = new ReceiptLedger(db, keyPair);
   const hitlStore = new HitlStore(db);
   const hitlBroker = new HitlBroker({
     store: hitlStore,
     config: { ...policy.hitl, broker_port: 0, poll_interval_ms: 50 },
     notifiers: [new TerminalHitlNotifier((msg) => process.stdout.write(msg))],
+    authToken: brokerToken.token,
   });
   const interceptor = new PolicyInterceptor({
     policyEngine: new PolicyEngine(policy),
@@ -177,7 +180,10 @@ async function runDemo(): Promise<void> {
       `${brokerUrl}/approvals/${pendingApproval.approval_id}/decision`,
       {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${brokerToken.token}`,
+        },
         body: JSON.stringify({ decision: 'APPROVED', decided_by: 'oncall-engineer' }),
       },
     );
@@ -235,9 +241,10 @@ async function runDemo(): Promise<void> {
     // Step 4: Cryptographic Ledger Verification via CLI `scopechain verify-ledger`
     // -------------------------------------------------------------------------
     console.log('[4/4] Running `scopechain verify-ledger` to verify SHA-256 chain & Ed25519 signatures...');
-    const tsxBin = path.resolve(process.cwd(), 'node_modules/.bin/tsx');
+    const tsxCli = path.resolve(process.cwd(), 'node_modules/tsx/dist/cli.mjs');
     const cliEntry = path.resolve(process.cwd(), 'src/cli.ts');
-    const { stdout } = await execFileAsync(tsxBin, [
+    const { stdout } = await execFileAsync(process.execPath, [
+      tsxCli,
       cliEntry,
       'verify-ledger',
       '--db',

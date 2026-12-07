@@ -137,7 +137,7 @@ export function createMockMcpServer(
   executions: MockToolExecution[] = [],
 ): McpServer {
   const server = new McpServer(
-    { name: 'scopechain-demo-mcp-server', version: '1.0.0' },
+    { name: 'scopechain-demo-mcp-server', version: '0.1.0' },
     { capabilities: { tools: {} } },
   );
 
@@ -261,7 +261,7 @@ export async function startMockMcpHttpServer(
               capabilities: { tools: {} },
               serverInfo: {
                 name: 'scopechain-demo-mcp-server',
-                version: '1.0.0',
+                version: '0.1.0',
               },
             },
           }),

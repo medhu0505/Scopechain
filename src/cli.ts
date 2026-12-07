@@ -12,7 +12,11 @@ import { Command } from 'commander';
 import { HitlBroker, HitlStore } from './hitl/index.js';
 import {
   loadEd25519PublicKey,
+  loadExistingBrokerToken,
+  loadExistingEd25519KeyPair,
+  loadOrGenerateBrokerToken,
   loadOrGenerateEd25519KeyPair,
+  parseCheckpointJson,
   ReceiptLedger,
   verifyLedger,
 } from './ledger/index.js';
@@ -27,7 +31,7 @@ import {
   StreamableHttpMcpProxy,
 } from './proxy/index.js';
 import { openScopechainDatabase } from './storage/sqlite.js';
-import type { HitlConfig, PolicyConfig } from './types.js';
+import type { HitlConfig, LedgerCheckpoint, PolicyConfig } from './types.js';
 
 const DEFAULT_DB_PATH = '~/.scopechain/scopechain.db';
 const DEFAULT_KEYS_DIR = '~/.scopechain/keys';
@@ -87,9 +91,14 @@ function buildRuntime(policyPath: string, overrides: RuntimeOverrides) {
 
   const db = openScopechainDatabase(dbPath);
   const keyPair = loadOrGenerateEd25519KeyPair(keysDir);
+  const brokerToken = loadOrGenerateBrokerToken(keysDir);
   const ledger = new ReceiptLedger(db, keyPair);
   const hitlStore = new HitlStore(db);
-  const hitlBroker = new HitlBroker({ store: hitlStore, config: hitlConfig });
+  const hitlBroker = new HitlBroker({
+    store: hitlStore,
+    config: hitlConfig,
+    authToken: brokerToken.token,
+  });
   const policyEngine = new PolicyEngine(policy);
   const interceptor = new PolicyInterceptor({
     policyEngine,
@@ -117,6 +126,7 @@ async function submitApprovalDecision(
   options: {
     policy?: string;
     db?: string;
+    keys?: string;
     brokerUrl?: string;
     by?: string;
   },
@@ -132,16 +142,24 @@ async function submitApprovalDecision(
     (loadedPolicy
       ? `http://${loadedPolicy.hitl.broker_host}:${loadedPolicy.hitl.broker_port}`
       : 'http://127.0.0.1:4141');
+  const keysDir = resolveKeysDir(loadedPolicy, options.keys);
+  const brokerToken = loadExistingBrokerToken(keysDir);
 
   // Prefer live localhost broker endpoint when reachable so waiting calls wake immediately
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1500);
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+    };
+    if (brokerToken) {
+      headers['authorization'] = `Bearer ${brokerToken}`;
+    }
     const resp = await fetch(
       `${brokerUrl.replace(/\/$/, '')}/approvals/${encodeURIComponent(approvalId)}/decision`,
       {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers,
         body: JSON.stringify({ decision, decided_by: decidedBy }),
         signal: controller.signal,
       },
@@ -200,7 +218,7 @@ export function createCliProgram(): Command {
     .description(
       'Drop-in MCP runtime policy and payload-bound HITL enforcement proxy with tamper-evident Ed25519 receipts.',
     )
-    .version('1.0.0')
+    .version('0.1.0')
     .enablePositionalOptions();
 
   program
@@ -330,6 +348,7 @@ export function createCliProgram(): Command {
     .argument('<approval_id>', 'Pending approval ID (e.g. apr_...)')
     .option('-p, --policy <path>', 'Optional policy.yaml path to resolve DB/broker defaults')
     .option('--db <path>', 'Override SQLite database path')
+    .option('--keys <dir>', 'Override keys directory used to load broker.token')
     .option('--broker-url <url>', 'Override HITL broker base URL')
     .option('--by <operator>', 'Operator identifier recorded on the decision')
     .action(
@@ -338,6 +357,7 @@ export function createCliProgram(): Command {
         options: {
           policy?: string;
           db?: string;
+          keys?: string;
           brokerUrl?: string;
           by?: string;
         },
@@ -355,6 +375,7 @@ export function createCliProgram(): Command {
     .argument('<approval_id>', 'Pending approval ID (e.g. apr_...)')
     .option('-p, --policy <path>', 'Optional policy.yaml path to resolve DB/broker defaults')
     .option('--db <path>', 'Override SQLite database path')
+    .option('--keys <dir>', 'Override keys directory used to load broker.token')
     .option('--broker-url <url>', 'Override HITL broker base URL')
     .option('--by <operator>', 'Operator identifier recorded on the decision')
     .action(
@@ -363,6 +384,7 @@ export function createCliProgram(): Command {
         options: {
           policy?: string;
           db?: string;
+          keys?: string;
           brokerUrl?: string;
           by?: string;
         },
@@ -375,19 +397,86 @@ export function createCliProgram(): Command {
     );
 
   program
-    .command('verify-ledger')
+    .command('checkpoint')
     .description(
-      'Walk the SQLite receipt chain and verify every SHA-256 link and Ed25519 signature',
+      'Sign and export a detached Ed25519 checkpoint for external tail-truncation verification',
     )
     .option('-p, --policy <path>', 'Optional policy.yaml path to resolve DB and keys dir')
     .option('--db <path>', 'Override SQLite database path')
     .option('--keys <dir>', 'Override Ed25519 keys directory')
+    .option('-o, --out <path>', 'Write signed checkpoint JSON to a file instead of stdout')
+    .action(
+      (options: {
+        policy?: string;
+        db?: string;
+        keys?: string;
+        out?: string;
+      }) => {
+        let loadedPolicy: PolicyConfig | undefined;
+        if (options.policy) {
+          loadedPolicy = loadPolicyFile(options.policy);
+        }
+
+        const dbPath = resolveDbPath(loadedPolicy, options.db);
+        const resolvedDb = path.resolve(expandHomePath(dbPath));
+        if (!fs.existsSync(resolvedDb)) {
+          process.stderr.write(
+            `[scopechain checkpoint] ERROR: SQLite ledger database not found at ${resolvedDb}\n`,
+          );
+          process.exitCode = 1;
+          return;
+        }
+
+        const keysDir = resolveKeysDir(loadedPolicy, options.keys);
+        let keyPair;
+        try {
+          keyPair = loadExistingEd25519KeyPair(keysDir);
+        } catch (err) {
+          process.stderr.write(
+            `[scopechain checkpoint] ERROR: ${err instanceof Error ? err.message : String(err)}\n`,
+          );
+          process.exitCode = 1;
+          return;
+        }
+
+        const db = openScopechainDatabase(resolvedDb);
+        try {
+          const ledger = new ReceiptLedger(db, keyPair);
+          const checkpoint = ledger.createCheckpoint();
+          const serialized = JSON.stringify(checkpoint, null, 2) + '\n';
+
+          if (options.out) {
+            const outPath = path.resolve(expandHomePath(options.out));
+            fs.mkdirSync(path.dirname(outPath), { recursive: true });
+            fs.writeFileSync(outPath, serialized, { encoding: 'utf8', mode: 0o644 });
+            process.stdout.write(
+              `[scopechain checkpoint] Wrote signed checkpoint (last_seq=${checkpoint.last_seq}, hash=${checkpoint.last_hash.slice(0, 16)}...) to ${outPath}\n`,
+            );
+          } else {
+            process.stdout.write(serialized);
+          }
+        } finally {
+          db.close();
+        }
+      },
+    );
+
+  program
+    .command('verify-ledger')
+    .description(
+      'Walk the SQLite receipt chain and verify every SHA-256 link, Ed25519 signature, and optional detached checkpoint',
+    )
+    .option('-p, --policy <path>', 'Optional policy.yaml path to resolve DB and keys dir')
+    .option('--db <path>', 'Override SQLite database path')
+    .option('--keys <dir>', 'Override Ed25519 keys directory')
+    .option('--checkpoint <path>', 'Path to an externally stored signed checkpoint JSON file')
     .option('--json', 'Emit verification report as JSON')
     .action(
       (options: {
         policy?: string;
         db?: string;
         keys?: string;
+        checkpoint?: string;
         json?: boolean;
       }) => {
         let loadedPolicy: PolicyConfig | undefined;
@@ -408,18 +497,53 @@ export function createCliProgram(): Command {
           return;
         }
 
+        let checkpoint: LedgerCheckpoint | undefined;
+        if (options.checkpoint) {
+          const checkpointPath = path.resolve(expandHomePath(options.checkpoint));
+          if (!fs.existsSync(checkpointPath)) {
+            const msg = `Checkpoint file not found at ${checkpointPath}`;
+            if (options.json) {
+              process.stdout.write(JSON.stringify({ valid: false, error: msg }) + '\n');
+            } else {
+              process.stderr.write(`[scopechain verify-ledger] ERROR: ${msg}\n`);
+            }
+            process.exitCode = 1;
+            return;
+          }
+          try {
+            checkpoint = parseCheckpointJson(fs.readFileSync(checkpointPath, 'utf8'));
+          } catch (err) {
+            const msg = `Invalid checkpoint JSON at ${checkpointPath}: ${err instanceof Error ? err.message : String(err)}`;
+            if (options.json) {
+              process.stdout.write(JSON.stringify({ valid: false, error: msg }) + '\n');
+            } else {
+              process.stderr.write(`[scopechain verify-ledger] ERROR: ${msg}\n`);
+            }
+            process.exitCode = 1;
+            return;
+          }
+        }
+
         const keysDir = resolveKeysDir(loadedPolicy, options.keys);
         const { publicKey } = loadEd25519PublicKey(keysDir);
 
         const db = openScopechainDatabase(resolvedDb);
         try {
-          const report = verifyLedger(db, publicKey);
+          const report = verifyLedger(
+            db,
+            publicKey,
+            checkpoint ? { checkpoint } : undefined,
+          );
 
           if (options.json) {
             process.stdout.write(JSON.stringify(report, null, 2) + '\n');
           } else if (report.valid) {
+            const cpSuffix =
+              report.checkpointVerified !== undefined
+                ? ', checkpoint=VERIFIED'
+                : '';
             process.stdout.write(
-              `[scopechain verify-ledger] OK: verified ${report.totalReceipts} receipt(s) (seq ${report.firstSeq ?? 0}..${report.lastSeq ?? 0}, key=${report.publicKeyFingerprint.slice(0, 16)}...)\n`,
+              `[scopechain verify-ledger] OK: verified ${report.totalReceipts} receipt(s) (seq ${report.firstSeq ?? 0}..${report.lastSeq ?? 0}, key=${report.publicKeyFingerprint.slice(0, 16)}...${cpSuffix})\n`,
             );
           } else {
             process.stderr.write(
@@ -444,11 +568,18 @@ export function createCliProgram(): Command {
   return program;
 }
 
-const isMainModule =
-  process.argv[1] !== undefined &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+function isExecutedDirectly(): boolean {
+  const invokedPath = process.argv[1];
+  if (!invokedPath) return false;
+  const currentModulePath = fileURLToPath(import.meta.url);
+  try {
+    return fs.realpathSync(invokedPath) === fs.realpathSync(currentModulePath);
+  } catch {
+    return path.resolve(invokedPath) === path.resolve(currentModulePath);
+  }
+}
 
-if (isMainModule) {
+if (isExecutedDirectly()) {
   const program = createCliProgram();
   program.parseAsync(process.argv).catch((err: unknown) => {
     process.stderr.write(

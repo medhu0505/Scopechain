@@ -5,12 +5,17 @@
 
 import nodeSqlParser from 'node-sql-parser';
 import type { EvaluatorResult, SqlReadonlyConfig } from '../../types.js';
+import {
+  DEFAULT_DENIED_SQL_FUNCTIONS,
+  DEFAULT_DENIED_SQL_RELATIONS,
+} from '../schema.js';
 
 const { Parser } = nodeSqlParser;
 
 /**
- * Statement types that mutate schema, data, privileges, or session state and
- * must never appear anywhere in a read-only SQL AST (including CTEs or subqueries).
+ * Statement types that mutate schema, data, privileges, session state, or can
+ * trigger side effects (`EXPLAIN`, `COPY`) and must never appear anywhere in a
+ * read-only SQL AST.
  */
 const FORBIDDEN_AST_TYPES = new Set<string>([
   'drop',
@@ -28,6 +33,7 @@ const FORBIDDEN_AST_TYPES = new Set<string>([
   'exec',
   'execute',
   'copy',
+  'explain',
   'load',
   'set',
   'use',
@@ -79,10 +85,103 @@ function lookupArgument(
 }
 
 /**
- * Recursively inspects an AST node for forbidden mutating statements,
- * `SELECT ... INTO` table creation, or locking clauses (`FOR UPDATE`).
+ * Strips leading SQL whitespace, line comments (`-- ...`), and block comments
+ * (`/* ... *\/`) to inspect leading statement keywords accurately.
  */
-function findNestedMutation(node: unknown, visited = new WeakSet<object>()): string | null {
+function stripLeadingSqlComments(sql: string): string {
+  let pos = 0;
+  const len = sql.length;
+
+  while (pos < len) {
+    while (pos < len && /\s/.test(sql[pos] ?? '')) {
+      pos++;
+    }
+    if (sql.startsWith('--', pos)) {
+      const nl = sql.indexOf('\n', pos + 2);
+      if (nl === -1) return '';
+      pos = nl + 1;
+      continue;
+    }
+    if (sql.startsWith('/*', pos)) {
+      const end = sql.indexOf('*/', pos + 2);
+      if (end === -1) return '';
+      pos = end + 2;
+      continue;
+    }
+    break;
+  }
+
+  return sql.slice(pos);
+}
+
+/**
+ * Normalizes a SQL identifier (function name or relation name) by stripping
+ * surrounding quotes (`"`, `` ` ``, `[...]`), stripping any leading schema
+ * prefix (`pg_catalog.pg_read_file` -> `pg_read_file`), and lowercasing.
+ */
+function normalizeSqlIdentifier(raw: string): string {
+  const cleaned = raw.trim();
+  const segments = cleaned
+    .split('.')
+    .map((seg) => seg.trim().replace(/^["`[]+|["`\]]+$/g, ''))
+    .filter(Boolean);
+  const last = segments[segments.length - 1] ?? cleaned;
+  return last.toLowerCase();
+}
+
+/**
+ * Extracts a normalized function name from a `node-sql-parser` function or
+ * aggregate function AST node (handling both `{ name: [{ value }] }` and plain strings).
+ */
+function extractFunctionName(node: Record<string, unknown>): string | null {
+  const nameField = node['name'];
+  if (typeof nameField === 'string') {
+    return normalizeSqlIdentifier(nameField);
+  }
+  if (nameField && typeof nameField === 'object') {
+    const nameObj = nameField as Record<string, unknown>;
+    if (Array.isArray(nameObj['name']) && nameObj['name'].length > 0) {
+      const lastPart = nameObj['name'][nameObj['name'].length - 1];
+      if (typeof lastPart === 'string') {
+        return normalizeSqlIdentifier(lastPart);
+      }
+      if (
+        lastPart &&
+        typeof lastPart === 'object' &&
+        typeof (lastPart as Record<string, unknown>)['value'] === 'string'
+      ) {
+        return normalizeSqlIdentifier(
+          String((lastPart as Record<string, unknown>)['value']),
+        );
+      }
+    }
+    if (typeof nameObj['value'] === 'string') {
+      return normalizeSqlIdentifier(nameObj['value']);
+    }
+  }
+  return null;
+}
+
+interface AstInspectionViolation {
+  reason: string;
+  details?: Record<string, unknown>;
+}
+
+/**
+ * Recursively inspects every node across the entire SQL AST (including CTEs,
+ * subqueries, `WHERE`, `HAVING`, `ORDER BY`, `SELECT` projections, and `FROM`
+ * clauses) for:
+ * - forbidden mutating/side-effect AST statement types (`DROP`, `DELETE`, `EXPLAIN`, `COPY`, etc.)
+ * - `SELECT ... INTO` clauses and `FOR UPDATE` row locks
+ * - denied function calls (with schema prefixes stripped and lowercased)
+ * - denied system/disclosure relations (e.g., `pg_stat_activity`, `pg_settings`)
+ */
+function inspectAstDeep(
+  node: unknown,
+  deniedFunctions: Set<string>,
+  deniedRelations: Set<string>,
+  visited = new WeakSet<object>(),
+): AstInspectionViolation | null {
   if (node === null || node === undefined || typeof node !== 'object') {
     return null;
   }
@@ -93,37 +192,72 @@ function findNestedMutation(node: unknown, visited = new WeakSet<object>()): str
 
   if (Array.isArray(node)) {
     for (const child of node) {
-      const hit = findNestedMutation(child, visited);
+      const hit = inspectAstDeep(child, deniedFunctions, deniedRelations, visited);
       if (hit) return hit;
     }
     return null;
   }
 
   const record = node as Record<string, unknown>;
+  const nodeType =
+    typeof record['type'] === 'string' ? record['type'].toLowerCase() : null;
 
-  if (typeof record['type'] === 'string') {
-    const normalizedType = record['type'].toLowerCase();
-    if (FORBIDDEN_AST_TYPES.has(normalizedType)) {
-      return `Forbidden SQL AST operation detected: ${normalizedType.toUpperCase()}`;
+  if (nodeType && FORBIDDEN_AST_TYPES.has(nodeType)) {
+    return {
+      reason: `Forbidden SQL AST operation detected: ${nodeType.toUpperCase()}`,
+      details: { operation: nodeType.toUpperCase() },
+    };
+  }
+
+  // Check function calls anywhere in the AST (SELECT, WHERE, HAVING, ORDER BY, CTEs, subqueries)
+  if (nodeType === 'function' || nodeType === 'aggr_func') {
+    const fnName = extractFunctionName(record);
+    if (fnName && deniedFunctions.has(fnName)) {
+      return {
+        reason: `Forbidden SQL function call detected: "${fnName}"`,
+        details: { deniedFunction: fnName },
+      };
     }
   }
 
   // Block `SELECT ... INTO new_table` / `SELECT ... INTO OUTFILE`
   if (record['into'] && typeof record['into'] === 'object') {
     const intoObj = record['into'] as Record<string, unknown>;
-    if (intoObj['position'] != null || intoObj['expr'] != null || intoObj['table'] != null) {
-      return 'Forbidden SQL SELECT ... INTO clause detected';
+    if (
+      intoObj['position'] != null ||
+      intoObj['expr'] != null ||
+      intoObj['table'] != null
+    ) {
+      return { reason: 'Forbidden SQL SELECT ... INTO clause detected' };
     }
   }
 
   // Block row-locking SELECT FOR UPDATE / FOR NO KEY UPDATE
   if (record['for_update'] != null && record['for_update'] !== false) {
-    return 'Forbidden SQL FOR UPDATE locking clause detected';
+    return { reason: 'Forbidden SQL FOR UPDATE locking clause detected' };
+  }
+
+  // Inspect FROM / JOIN relation entries (including CTEs and nested subqueries)
+  if (Array.isArray(record['from'])) {
+    for (const fromItem of record['from']) {
+      if (fromItem && typeof fromItem === 'object') {
+        const tableField = (fromItem as Record<string, unknown>)['table'];
+        if (typeof tableField === 'string' && tableField.trim().length > 0) {
+          const normalizedRel = normalizeSqlIdentifier(tableField);
+          if (deniedRelations.has(normalizedRel)) {
+            return {
+              reason: `Forbidden SQL relation access detected: "${normalizedRel}"`,
+              details: { deniedRelation: normalizedRel },
+            };
+          }
+        }
+      }
+    }
   }
 
   for (const [key, value] of Object.entries(record)) {
     if (key === 'loc') continue;
-    const hit = findNestedMutation(value, visited);
+    const hit = inspectAstDeep(value, deniedFunctions, deniedRelations, visited);
     if (hit) return hit;
   }
 
@@ -132,8 +266,9 @@ function findNestedMutation(node: unknown, visited = new WeakSet<object>()): str
 
 /**
  * Deterministic AST-based read-only SQL evaluator.
- * Fails closed on parse errors, multi-statement queries, non-SELECT statements,
- * or nested mutating CTEs/clauses regardless of comments or casing.
+ * Fails closed on parse errors, `EXPLAIN` / `EXPLAIN ANALYZE`, `COPY`,
+ * multi-statement queries, non-SELECT statements, nested mutating CTEs/clauses,
+ * dangerous side-effect/disclosure functions, and sensitive system relations.
  */
 export function evaluateSqlReadonly(
   args: Record<string, unknown>,
@@ -162,6 +297,23 @@ export function evaluateSqlReadonly(
     };
   }
 
+  // Explicit pre-parse guard for EXPLAIN / EXPLAIN ANALYZE and COPY across all dialects
+  const strippedLead = stripLeadingSqlComments(trimmed);
+  if (/^explain\b/i.test(strippedLead)) {
+    return {
+      passed: false,
+      reason: 'Forbidden SQL statement: EXPLAIN / EXPLAIN ANALYZE is not allowed',
+      details: { statementType: 'EXPLAIN' },
+    };
+  }
+  if (/^copy\b/i.test(strippedLead)) {
+    return {
+      passed: false,
+      reason: 'Forbidden SQL statement: COPY is not allowed',
+      details: { statementType: 'COPY' },
+    };
+  }
+
   const parser = new Parser();
   let ast: unknown;
   try {
@@ -175,7 +327,9 @@ export function evaluateSqlReadonly(
     };
   }
 
-  const statements = Array.isArray(ast) ? ast.filter((s) => s !== null && s !== undefined) : [ast];
+  const statements = Array.isArray(ast)
+    ? ast.filter((s) => s !== null && s !== undefined)
+    : [ast];
 
   if (statements.length === 0) {
     return {
@@ -186,7 +340,9 @@ export function evaluateSqlReadonly(
 
   if (!config.allow_multi_statement && statements.length > 1) {
     const types = statements.map((s) =>
-      s && typeof s === 'object' && typeof (s as Record<string, unknown>)['type'] === 'string'
+      s &&
+      typeof s === 'object' &&
+      typeof (s as Record<string, unknown>)['type'] === 'string'
         ? String((s as Record<string, unknown>)['type']).toUpperCase()
         : 'UNKNOWN',
     );
@@ -197,7 +353,19 @@ export function evaluateSqlReadonly(
     };
   }
 
-  const allowedTypes = new Set(config.allowed_statements.map((s) => s.toLowerCase()));
+  const allowedTypes = new Set(
+    config.allowed_statements.map((s) => s.toLowerCase()),
+  );
+  const deniedFunctions = new Set(
+    (config.denied_functions ?? [...DEFAULT_DENIED_SQL_FUNCTIONS]).map((fn) =>
+      normalizeSqlIdentifier(fn),
+    ),
+  );
+  const deniedRelations = new Set(
+    (config.denied_relations ?? [...DEFAULT_DENIED_SQL_RELATIONS]).map((rel) =>
+      normalizeSqlIdentifier(rel),
+    ),
+  );
 
   for (let i = 0; i < statements.length; i++) {
     const stmt = statements[i];
@@ -209,8 +377,12 @@ export function evaluateSqlReadonly(
     }
 
     const stmtType = (stmt as Record<string, unknown>)['type'];
-    if (typeof stmtType !== 'string' || !allowedTypes.has(stmtType.toLowerCase())) {
-      const displayType = typeof stmtType === 'string' ? stmtType.toUpperCase() : 'UNKNOWN';
+    if (
+      typeof stmtType !== 'string' ||
+      !allowedTypes.has(stmtType.toLowerCase())
+    ) {
+      const displayType =
+        typeof stmtType === 'string' ? stmtType.toUpperCase() : 'UNKNOWN';
       return {
         passed: false,
         reason: `Disallowed SQL statement type "${displayType}" (allowed: ${Array.from(allowedTypes).map((t) => t.toUpperCase()).join(', ')})`,
@@ -218,11 +390,12 @@ export function evaluateSqlReadonly(
       };
     }
 
-    const nestedMutation = findNestedMutation(stmt);
-    if (nestedMutation) {
+    const violation = inspectAstDeep(stmt, deniedFunctions, deniedRelations);
+    if (violation) {
       return {
         passed: false,
-        reason: nestedMutation,
+        reason: violation.reason,
+        ...(violation.details ? { details: violation.details } : {}),
       };
     }
   }

@@ -12,6 +12,7 @@ export {
   PolicyInterceptor,
   SCOPECHAIN_APPROVAL_HEADER,
   SCOPECHAIN_APPROVAL_META_KEY,
+  SCOPECHAIN_APPROVAL_PENDING_CODE,
   SCOPECHAIN_POLICY_DENIED_CODE,
   type InterceptToolCallInput,
   type InterceptToolCallResult,

@@ -13,6 +13,7 @@ import type { PolicyEngine } from '../policy/engine.js';
 import type { LedgerDecision, LedgerReceipt } from '../types.js';
 
 export const SCOPECHAIN_POLICY_DENIED_CODE = -32003 as const;
+export const SCOPECHAIN_APPROVAL_PENDING_CODE = -32004 as const;
 export const SCOPECHAIN_APPROVAL_META_KEY = 'scopechain_approval_id' as const;
 export const SCOPECHAIN_APPROVAL_HEADER = 'x-scopechain-approval-id' as const;
 
@@ -23,6 +24,8 @@ export interface InterceptToolCallInput {
   transport: 'stdio' | 'streamable-http';
   /** Optional approval ID supplied via HTTP header or `params._meta.scopechain_approval_id`. */
   approvalId?: string;
+  /** Optional bounded wait timeout in milliseconds before returning APPROVAL_PENDING. */
+  waitTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -39,6 +42,36 @@ export type InterceptToolCallResult =
     }
   | {
       allowed: false;
+      pending: true;
+      aborted?: false;
+      decision: 'HITL_PENDING';
+      code: typeof SCOPECHAIN_APPROVAL_PENDING_CODE;
+      matchedRule: string;
+      reason: string;
+      traceparent: string;
+      payloadHash: string;
+      approvalId: string;
+      expiresAt: number;
+      retryHeader: typeof SCOPECHAIN_APPROVAL_HEADER;
+      receipt: LedgerReceipt;
+    }
+  | {
+      allowed: false;
+      pending?: false;
+      aborted: true;
+      decision: 'HITL_PENDING';
+      code: typeof SCOPECHAIN_POLICY_DENIED_CODE;
+      matchedRule: string;
+      reason: string;
+      traceparent: string;
+      payloadHash: string;
+      approvalId: string;
+      receipt: LedgerReceipt;
+    }
+  | {
+      allowed: false;
+      pending?: false;
+      aborted?: false;
       decision: Exclude<LedgerDecision, 'ALLOW' | 'HITL_APPROVED' | 'HITL_PENDING'>;
       code: number;
       matchedRule: string;
@@ -232,6 +265,7 @@ export class PolicyInterceptor {
     }
 
     // Interactive blocking HITL flow: create pending approval, notify, await decision, consume atomically
+    let pendingReceipt: LedgerReceipt | null = null;
     const outcome = await this.hitlBroker.requestAndAwaitApproval(
       {
         toolName: input.toolName,
@@ -242,8 +276,11 @@ export class PolicyInterceptor {
       },
       {
         ...(input.signal ? { signal: input.signal } : {}),
+        ...(input.waitTimeoutMs !== undefined
+          ? { waitTimeoutMs: input.waitTimeoutMs }
+          : {}),
         onCreated: (record) => {
-          this.ledger.append({
+          pendingReceipt = this.ledger.append({
             traceparent,
             tool_name: input.toolName,
             payload_hash: record.payload_hash,
@@ -277,6 +314,60 @@ export class PolicyInterceptor {
       };
     }
 
+    if (outcome.status === 'PENDING_TIMEOUT') {
+      const receipt =
+        pendingReceipt ??
+        this.ledger.append({
+          traceparent,
+          tool_name: input.toolName,
+          payload_hash: outcome.payloadHash,
+          decision: 'HITL_PENDING',
+          matched_rule: decision.matchedRule,
+          approval_id: outcome.approvalId,
+        });
+
+      return {
+        allowed: false,
+        pending: true,
+        decision: 'HITL_PENDING',
+        code: SCOPECHAIN_APPROVAL_PENDING_CODE,
+        matchedRule: decision.matchedRule,
+        reason: outcome.reason,
+        traceparent,
+        payloadHash: outcome.payloadHash,
+        approvalId: outcome.approvalId,
+        expiresAt: outcome.expiresAt,
+        retryHeader: SCOPECHAIN_APPROVAL_HEADER,
+        receipt,
+      };
+    }
+
+    if (outcome.status === 'ABORTED') {
+      const receipt =
+        pendingReceipt ??
+        this.ledger.append({
+          traceparent,
+          tool_name: input.toolName,
+          payload_hash: outcome.payloadHash,
+          decision: 'HITL_PENDING',
+          matched_rule: decision.matchedRule,
+          approval_id: outcome.approvalId,
+        });
+
+      return {
+        allowed: false,
+        aborted: true,
+        decision: 'HITL_PENDING',
+        code: SCOPECHAIN_POLICY_DENIED_CODE,
+        matchedRule: decision.matchedRule,
+        reason: outcome.reason,
+        traceparent,
+        payloadHash: outcome.payloadHash,
+        approvalId: outcome.approvalId,
+        receipt,
+      };
+    }
+
     let finalDecision: Exclude<
       LedgerDecision,
       'ALLOW' | 'HITL_APPROVED' | 'HITL_PENDING'
@@ -284,7 +375,11 @@ export class PolicyInterceptor {
 
     if (outcome.status === 'EXPIRED') {
       finalDecision = 'HITL_EXPIRED';
-    } else if (outcome.status === 'CONSUME_FAILED' && outcome.consumeResult && !outcome.consumeResult.ok) {
+    } else if (
+      outcome.status === 'CONSUME_FAILED' &&
+      outcome.consumeResult &&
+      !outcome.consumeResult.ok
+    ) {
       if (outcome.consumeResult.code === 'PAYLOAD_MISMATCH') {
         finalDecision = 'HITL_PAYLOAD_MISMATCH';
       } else if (outcome.consumeResult.code === 'ALREADY_CONSUMED') {

@@ -4,7 +4,7 @@
  */
 
 /**
- * Supported MCP specification version enforced by scopechain v1.0.
+ * Supported MCP specification version enforced by scopechain v0.1.0.
  */
 export const MCP_PROTOCOL_VERSION = '2026-07-28' as const;
 
@@ -51,6 +51,10 @@ export interface SqlReadonlyConfig {
   allow_multi_statement: boolean;
   /** Explicit allowlist of AST root statement types (defaults to `['select']`). */
   allowed_statements: string[];
+  /** Lowercased function names (schema-stripped) explicitly denied across the entire AST. */
+  denied_functions: string[];
+  /** Lowercased relation/table/view names (schema-stripped) explicitly denied across the AST. */
+  denied_relations: string[];
 }
 
 /**
@@ -146,6 +150,8 @@ export interface SlackNotifierConfig {
  */
 export interface HitlConfig {
   approval_ttl_seconds: number;
+  /** Max milliseconds Streamable HTTP proxy waits inline before returning APPROVAL_PENDING. */
+  http_wait_timeout_ms: number;
   poll_interval_ms: number;
   broker_host: string;
   broker_port: number;
@@ -337,6 +343,31 @@ export interface AppendReceiptInput {
 }
 
 /**
+ * Unsigned detached checkpoint body canonicalized with RFC 8785 JCS and signed with Ed25519.
+ */
+export interface LedgerCheckpointBody {
+  last_seq: number;
+  last_hash: string;
+  timestamp_utc: string;
+  public_key_fingerprint: string;
+}
+
+/**
+ * Signed detached ledger checkpoint stored externally to detect local SQLite tail truncation.
+ */
+export interface LedgerCheckpoint extends LedgerCheckpointBody {
+  /** Base64-encoded Ed25519 signature over RFC 8785 JCS canonicalized `LedgerCheckpointBody`. */
+  signature: string;
+}
+
+/**
+ * Optional parameters passed to `verifyLedger()`.
+ */
+export interface VerifyLedgerOptions {
+  checkpoint?: LedgerCheckpoint;
+}
+
+/**
  * Single integrity failure detected by `scopechain verify-ledger`.
  */
 export interface LedgerVerificationError {
@@ -345,7 +376,9 @@ export interface LedgerVerificationError {
     | 'SEQ_GAP'
     | 'PREV_HASH_MISMATCH'
     | 'CURR_HASH_MISMATCH'
-    | 'INVALID_SIGNATURE';
+    | 'INVALID_SIGNATURE'
+    | 'TRUNCATION_DETECTED'
+    | 'CHECKPOINT_MISMATCH';
   message: string;
 }
 
@@ -358,6 +391,7 @@ export interface LedgerVerificationResult {
   firstSeq: number | null;
   lastSeq: number | null;
   publicKeyFingerprint: string;
+  checkpointVerified?: boolean;
   errors: LedgerVerificationError[];
 }
 

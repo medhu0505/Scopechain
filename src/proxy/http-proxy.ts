@@ -185,6 +185,12 @@ export class StreamableHttpMcpProxy {
 
     const server = http.createServer((req, res) => {
       void this.handleRequest(req, res).catch((err: unknown) => {
+        if (res.writableEnded || res.destroyed) {
+          return;
+        }
+        if (err instanceof Error && err.name === 'AbortError') {
+          return;
+        }
         if (!res.headersSent) {
           sendJsonResponse(res, 502, {
             jsonrpc: '2.0',
@@ -235,11 +241,33 @@ export class StreamableHttpMcpProxy {
   ): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
 
-    if (method === 'GET' && req.url === '/health') {
+    const reqPathname = new URL(req.url ?? '/', this.getBaseUrl()).pathname;
+
+    if (method === 'GET' && reqPathname === '/health') {
       sendJsonResponse(res, 200, {
         status: 'ok',
         service: 'scopechain-mcp-http-proxy',
         target: this.targetUrl.toString(),
+      });
+      return;
+    }
+
+    const acceptHeader = String(req.headers['accept'] ?? '').toLowerCase();
+    if (
+      method === 'GET' &&
+      reqPathname === '/' &&
+      this.targetUrl.pathname !== '/' &&
+      !acceptHeader.includes('text/event-stream')
+    ) {
+      sendJsonResponse(res, 200, {
+        status: 'ok',
+        service: 'scopechain-mcp-http-proxy',
+        version: '0.1.0',
+        protocol: '2026-07-28',
+        endpoints: {
+          mcp: this.targetUrl.pathname,
+          health: '/health',
+        },
       });
       return;
     }
@@ -250,7 +278,28 @@ export class StreamableHttpMcpProxy {
     }
 
     if (method === 'GET' || method === 'DELETE') {
-      await this.forwardRawRequest(req, res, method);
+      const reqAbort = new AbortController();
+      const onDisconnect = (): void => {
+        if (!res.writableEnded) {
+          reqAbort.abort();
+        }
+      };
+      req.once('aborted', onDisconnect);
+      res.once('close', onDisconnect);
+      try {
+        await this.forwardRawRequest(
+          req,
+          res,
+          method,
+          undefined,
+          undefined,
+          undefined,
+          reqAbort.signal,
+        );
+      } finally {
+        req.off('aborted', onDisconnect);
+        res.off('close', onDisconnect);
+      }
       return;
     }
 
@@ -297,15 +346,33 @@ export class StreamableHttpMcpProxy {
       return;
     }
 
+    if (
+      parsedBody === null ||
+      typeof parsedBody !== 'object' ||
+      Array.isArray(parsedBody)
+    ) {
+      sendJsonResponse(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: -32600,
+          message:
+            '[scopechain] Invalid Request: single JSON-RPC object required (JSON-RPC batch arrays are not supported)',
+        },
+      });
+      return;
+    }
+
+    const message = parsedBody as JsonRpcRequestObject;
+
     // Step 1: Enforce Streamable HTTP (2026-07-28) Mcp-Method & Mcp-Name header validation
     const headerValidation = validateStreamableHttpHeaders(
       req.headers,
-      parsedBody,
+      message,
     );
 
     if (!headerValidation.valid) {
-      const firstMsg = Array.isArray(parsedBody) ? parsedBody[0] : parsedBody;
-      const firstObj = normalizeObject(firstMsg);
+      const firstObj = normalizeObject(message);
       const firstParams = normalizeObject(firstObj['params']);
       const firstMeta = normalizeObject(firstParams['_meta']);
       const traceparent = extractOrGenerateTraceparent(firstMeta);
@@ -362,106 +429,148 @@ export class StreamableHttpMcpProxy {
       typeof headerApprovalRaw === 'string' ? headerApprovalRaw.trim() : undefined;
 
     const reqAbort = new AbortController();
-    req.once('close', () => {
+    const onDisconnect = (): void => {
       if (!res.writableEnded) {
         reqAbort.abort();
       }
-    });
+    };
+    req.once('aborted', onDisconnect);
+    res.once('close', onDisconnect);
 
-    // Step 2: Intercept single or batched tools/call requests
-    const isBatch = Array.isArray(parsedBody);
-    const messages: unknown[] = isBatch ? (parsedBody as unknown[]) : [parsedBody];
-    const modifiedMessages: unknown[] = [];
-    const lastDecisionHeaders: Record<string, string> = {};
+    try {
+      // Step 2: Intercept single tools/call request
+      let forwardMessage: unknown = message;
+      const lastDecisionHeaders: Record<string, string> = {};
+      const httpWaitTimeoutMs = this.hitlBroker.getConfig().http_wait_timeout_ms;
 
-    for (const msg of messages) {
-      if (!isToolCallMessage(msg)) {
-        modifiedMessages.push(msg);
-        continue;
-      }
+      if (isToolCallMessage(message)) {
+        const params = normalizeObject(message.params);
+        const toolName = typeof params['name'] === 'string' ? params['name'] : '';
+        const args = normalizeObject(params['arguments']);
+        const meta = normalizeObject(params['_meta']);
 
-      const params = normalizeObject(msg.params);
-      const toolName = typeof params['name'] === 'string' ? params['name'] : '';
-      const args = normalizeObject(params['arguments']);
-      const meta = normalizeObject(params['_meta']);
-
-      if (!toolName) {
-        sendJsonResponse(res, 400, {
-          jsonrpc: '2.0',
-          id: msg.id ?? null,
-          error: {
-            code: -32602,
-            message: '[scopechain] Invalid tools/call request: missing params.name',
-          },
-        });
-        return;
-      }
-
-      const result = await this.interceptor.interceptToolCall({
-        toolName,
-        arguments: args,
-        meta,
-        transport: 'streamable-http',
-        ...(headerApprovalId ? { approvalId: headerApprovalId } : {}),
-        signal: reqAbort.signal,
-      });
-
-      if (!result.allowed) {
-        sendJsonResponse(
-          res,
-          200,
-          {
+        if (!toolName) {
+          sendJsonResponse(res, 400, {
             jsonrpc: '2.0',
-            id: msg.id ?? null,
+            id: message.id ?? null,
             error: {
-              code: result.code,
-              message: `[scopechain ${result.decision}] ${result.reason}`,
-              data: {
-                decision: result.decision,
-                matched_rule: result.matchedRule,
-                payload_hash: result.payloadHash,
-                traceparent: result.traceparent,
-                approval_id: result.approvalId,
-                receipt_seq: result.receipt.seq,
-                receipt_hash: result.receipt.curr_hash,
+              code: -32602,
+              message: '[scopechain] Invalid tools/call request: missing params.name',
+            },
+          });
+          return;
+        }
+
+        const result = await this.interceptor.interceptToolCall({
+          toolName,
+          arguments: args,
+          meta,
+          transport: 'streamable-http',
+          ...(headerApprovalId ? { approvalId: headerApprovalId } : {}),
+          waitTimeoutMs: httpWaitTimeoutMs,
+          signal: reqAbort.signal,
+        });
+
+        if (!result.allowed) {
+          if (result.aborted || res.writableEnded || res.destroyed) {
+            return;
+          }
+
+          if (result.pending) {
+            sendJsonResponse(
+              res,
+              200,
+              {
+                jsonrpc: '2.0',
+                id: message.id ?? null,
+                error: {
+                  code: result.code,
+                  message: `[scopechain APPROVAL_PENDING] ${result.reason}`,
+                  data: {
+                    status: 'APPROVAL_PENDING',
+                    approval_id: result.approvalId,
+                    payload_hash: result.payloadHash,
+                    expires_at: new Date(result.expiresAt).toISOString(),
+                    retry_header: result.retryHeader,
+                    matched_rule: result.matchedRule,
+                    traceparent: result.traceparent,
+                    receipt_seq: result.receipt.seq,
+                    receipt_hash: result.receipt.curr_hash,
+                  },
+                },
+              },
+              {
+                'x-scopechain-decision': 'APPROVAL_PENDING',
+                'x-scopechain-receipt-seq': String(result.receipt.seq),
+              },
+            );
+            return;
+          }
+
+          sendJsonResponse(
+            res,
+            200,
+            {
+              jsonrpc: '2.0',
+              id: message.id ?? null,
+              error: {
+                code: result.code,
+                message: `[scopechain ${result.decision}] ${result.reason}`,
+                data: {
+                  decision: result.decision,
+                  matched_rule: result.matchedRule,
+                  payload_hash: result.payloadHash,
+                  traceparent: result.traceparent,
+                  approval_id: result.approvalId,
+                  receipt_seq: result.receipt.seq,
+                  receipt_hash: result.receipt.curr_hash,
+                },
               },
             },
+            {
+              'x-scopechain-decision': result.decision,
+              'x-scopechain-receipt-seq': String(result.receipt.seq),
+            },
+          );
+          return;
+        }
+
+        lastDecisionHeaders['x-scopechain-decision'] = result.decision;
+        lastDecisionHeaders['x-scopechain-receipt-seq'] = String(result.receipt.seq);
+
+        forwardMessage = {
+          ...message,
+          params: {
+            ...params,
+            _meta: {
+              ...meta,
+              [TRACEPARENT_META_KEY]: result.traceparent,
+            },
           },
-          {
-            'x-scopechain-decision': result.decision,
-            'x-scopechain-receipt-seq': String(result.receipt.seq),
-          },
-        );
+        };
+      }
+
+      if (res.writableEnded || res.destroyed || reqAbort.signal.aborted) {
         return;
       }
 
-      lastDecisionHeaders['x-scopechain-decision'] = result.decision;
-      lastDecisionHeaders['x-scopechain-receipt-seq'] = String(result.receipt.seq);
+      const forwardBody = JSON.stringify(forwardMessage);
+      const forwardHeaders = buildForwardHeaders(req.headers);
+      forwardHeaders['content-type'] = 'application/json';
 
-      modifiedMessages.push({
-        ...msg,
-        params: {
-          ...params,
-          _meta: {
-            ...meta,
-            [TRACEPARENT_META_KEY]: result.traceparent,
-          },
-        },
-      });
+      await this.forwardRawRequest(
+        req,
+        res,
+        'POST',
+        forwardBody,
+        forwardHeaders,
+        lastDecisionHeaders,
+        reqAbort.signal,
+      );
+    } finally {
+      req.off('aborted', onDisconnect);
+      res.off('close', onDisconnect);
     }
-
-    const forwardBody = JSON.stringify(isBatch ? modifiedMessages : modifiedMessages[0]);
-    const forwardHeaders = buildForwardHeaders(req.headers);
-    forwardHeaders['content-type'] = 'application/json';
-
-    await this.forwardRawRequest(
-      req,
-      res,
-      'POST',
-      forwardBody,
-      forwardHeaders,
-      lastDecisionHeaders,
-    );
   }
 
   private async forwardRawRequest(
@@ -471,6 +580,7 @@ export class StreamableHttpMcpProxy {
     body?: string,
     customHeaders?: Record<string, string>,
     extraResponseHeaders?: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<void> {
     const incomingUrl = new URL(req.url ?? '/', this.getBaseUrl());
     const upstreamUrl = new URL(this.targetUrl.toString());
@@ -482,6 +592,7 @@ export class StreamableHttpMcpProxy {
     const upstreamResp = await this.fetchImpl(upstreamUrl.toString(), {
       method,
       headers,
+      ...(signal ? { signal } : {}),
       ...(body !== undefined ? { body } : {}),
     });
 

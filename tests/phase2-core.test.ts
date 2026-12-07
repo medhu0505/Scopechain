@@ -247,6 +247,7 @@ describe('HitlStore & HitlBroker payload-bound single-use enforcement', () => {
       store,
       config: {
         approval_ttl_seconds: 60,
+        http_wait_timeout_ms: 25_000,
         poll_interval_ms: 50,
         broker_host: '127.0.0.1',
         broker_port: 0,
@@ -277,7 +278,10 @@ describe('HitlStore & HitlBroker payload-bound single-use enforcement', () => {
         `${baseUrl}/approvals/${pending.approval_id}/decision`,
         {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${broker.getAuthToken()}`,
+          },
           body: JSON.stringify({ decision: 'APPROVED', decided_by: 'alice' }),
         },
       );

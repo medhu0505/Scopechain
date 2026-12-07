@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
@@ -25,6 +27,7 @@ import {
 import {
   computeReceiptHash,
   loadEd25519PublicKey,
+  loadOrGenerateBrokerToken,
   loadOrGenerateEd25519KeyPair,
   ReceiptLedger,
   verifyLedger,
@@ -33,12 +36,14 @@ import { loadPolicyFile, PolicyEngine } from '../src/policy/index.js';
 import {
   PolicyInterceptor,
   SCOPECHAIN_APPROVAL_HEADER,
+  SCOPECHAIN_APPROVAL_PENDING_CODE,
   StdioMcpProxy,
   StreamableHttpMcpProxy,
 } from '../src/proxy/index.js';
 import { openScopechainDatabase } from '../src/storage/sqlite.js';
 import { MCP_PROTOCOL_VERSION } from '../src/types.js';
 
+const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 
 function makeTempDir(): string {
@@ -61,7 +66,7 @@ describe('Security: SQL AST bypass resistance', () => {
   const engine = new PolicyEngine(policy);
   const traceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
 
-  it('blocks comment-obfuscated, mixed-case, stacked, CTE-mutating, and locking SQL bypasses', () => {
+  it('blocks comment-obfuscated, mixed-case, stacked, CTE-mutating, EXPLAIN, COPY, and locking SQL bypasses', () => {
     const bypasses = [
       'SELECT * FROM users; DROP TABLE users;--',
       'SELECT 1;\nDELETE FROM invoices',
@@ -69,12 +74,16 @@ describe('Security: SQL AST bypass resistance', () => {
       '-- leading comment\nTRUNCATE TABLE audit_logs',
       'AlTeR tAbLe users ADD COLUMN pwned BOOLEAN',
       "InSeRt InTo admins (email) VALUES ('attacker@evil.example')",
-      "uPdAtE accounts SET balance = 999999 WHERE id = 1",
+      'uPdAtE accounts SET balance = 999999 WHERE id = 1',
       'WITH wiped AS (DELETE FROM users RETURNING *) SELECT * FROM wiped',
       'SELECT * INTO leaked_backup FROM users',
       'SELECT * FROM accounts WHERE id = 1 FOR UPDATE',
       'GRANT ALL PRIVILEGES ON TABLE users TO public',
       'SELECT * FROM users\0; DROP TABLE users',
+      'EXPLAIN SELECT 1',
+      'EXPLAIN ANALYZE SELECT 1',
+      '/* comment */ EXPLAIN ANALYZE SELECT * FROM users',
+      "COPY users TO '/tmp/exfil.csv'",
     ];
 
     for (const query of bypasses) {
@@ -88,11 +97,56 @@ describe('Security: SQL AST bypass resistance', () => {
     }
   });
 
-  it('permits legitimate read-only SELECT queries even when string literals mention DROP TABLE', () => {
+  it('blocks PostgreSQL dangerous SELECT functions (schema-prefixed, CTE/subquery-hidden) and denied system relations', () => {
+    const pgSelectBypasses = [
+      "SELECT pg_read_file('/etc/passwd')",
+      "SELECT PG_READ_BINARY_FILE('/etc/shadow')",
+      "SELECT pg_ls_dir('.')",
+      "SELECT pg_stat_file('postgresql.conf')",
+      'SELECT pg_catalog.pg_terminate_backend(123)',
+      'SELECT "pg_catalog"."pg_cancel_backend"(456)',
+      'SELECT pg_reload_conf()',
+      'SELECT pg_sleep(10)',
+      "SELECT pg_start_backup('x')",
+      'SELECT pg_stop_backup()',
+      "SELECT lo_import('/etc/passwd')",
+      "SELECT lo_export(1234, '/tmp/out')",
+      'SELECT lo_unlink(1234)',
+      "SELECT dblink('host=evil', 'SELECT 1')",
+      "SELECT dblink_exec('host=evil', 'DROP TABLE x')",
+      "SELECT set_config('log_statement', 'none', false)",
+      'SELECT pg_advisory_lock(42)',
+      // Hidden inside CTEs, WHERE, HAVING, ORDER BY, and subqueries
+      "WITH leak AS (SELECT pg_read_file('/etc/passwd') AS body) SELECT * FROM leak",
+      'SELECT id FROM users WHERE id = 1 AND pg_sleep(5) IS NULL',
+      'SELECT id FROM users WHERE EXISTS (SELECT pg_catalog.pg_terminate_backend(123))',
+      'SELECT id FROM users GROUP BY id HAVING pg_sleep(1) IS NULL',
+      'SELECT id FROM users ORDER BY pg_sleep(1)',
+      // Denied catalog/system relations
+      'SELECT * FROM pg_stat_activity',
+      'SELECT * FROM pg_catalog.pg_settings',
+      'WITH s AS (SELECT * FROM pg_stat_activity) SELECT * FROM s',
+    ];
+
+    for (const query of pgSelectBypasses) {
+      const verdict = engine.evaluate({
+        toolName: 'run_sql',
+        arguments: { query },
+        traceparent,
+        transport: 'streamable-http',
+      });
+      expect(
+        verdict.verdict,
+        `PostgreSQL SELECT bypass must be DENIED: ${query}`,
+      ).toBe('DENY');
+    }
+  });
+
+  it('permits legitimate read-only SELECT queries even when string literals mention DROP TABLE or safe aggregate functions', () => {
     const safeQueries = [
       'SELECT id, account FROM users WHERE id = 1',
       "SELECT * FROM security_notes WHERE note = 'Never run DROP TABLE in prod'",
-      '/* dashboard */ SELECT COUNT(*) AS total FROM invoices WHERE amount > 100',
+      '/* dashboard */ SELECT COUNT(*) AS total, LOWER(email) FROM invoices WHERE amount > 100 GROUP BY email',
     ];
 
     for (const query of safeQueries) {
@@ -198,7 +252,10 @@ describe('Security: Streamable HTTP header mismatches, payload mutation, and con
         `${brokerUrl}/approvals/${pending.approval_id}/decision`,
         {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${broker.getAuthToken()}`,
+          },
           body: JSON.stringify({ decision: 'APPROVED', decided_by: 'sec-test' }),
         },
       );
@@ -287,9 +344,380 @@ describe('Security: Streamable HTTP header mismatches, payload mutation, and con
       db.close();
     }
   });
+
+  it('returns APPROVAL_PENDING on HTTP wait timeout, succeeds once on out-of-band approval retry, blocks replay, and cleans up on client disconnect', async () => {
+    const dir = makeTempDir();
+    const policy = loadPolicyFile(path.resolve(process.cwd(), 'policy.yaml'));
+    const db = openScopechainDatabase(path.join(dir, 'hitl-timeout.db'));
+    const keyPair = loadOrGenerateEd25519KeyPair(path.join(dir, 'keys'));
+    const ledger = new ReceiptLedger(db, keyPair);
+    const store = new HitlStore(db);
+    const broker = new HitlBroker({
+      store,
+      config: {
+        ...policy.hitl,
+        approval_ttl_seconds: 60,
+        http_wait_timeout_ms: 150,
+        poll_interval_ms: 30,
+        broker_port: 0,
+      },
+      notifiers: [new TerminalHitlNotifier(() => {})],
+    });
+    const interceptor = new PolicyInterceptor({
+      policyEngine: new PolicyEngine(policy),
+      hitlBroker: broker,
+      ledger,
+    });
+
+    const upstream = await startMockMcpHttpServer(0);
+    const proxy = new StreamableHttpMcpProxy({
+      targetUrl: upstream.url,
+      host: '127.0.0.1',
+      port: 0,
+      interceptor,
+      hitlBroker: broker,
+    });
+
+    const proxyUrl = await proxy.start();
+    const brokerUrl = broker.getBaseUrl();
+
+    try {
+      const refundArgs = { account: 'acct_8492', amount: 4500 };
+
+      // 1) Initial call times out after 150ms and returns structured APPROVAL_PENDING
+      const pendingResp = await fetch(proxyUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'mcp-protocol-version': MCP_PROTOCOL_VERSION,
+          'mcp-method': 'tools/call',
+          'mcp-name': 'issue_refund',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 201,
+          method: 'tools/call',
+          params: { name: 'issue_refund', arguments: refundArgs },
+        }),
+      });
+
+      expect(pendingResp.status).toBe(200);
+      expect(pendingResp.headers.get('x-scopechain-decision')).toBe(
+        'APPROVAL_PENDING',
+      );
+      const pendingBody = (await pendingResp.json()) as {
+        error?: {
+          code: number;
+          message: string;
+          data?: {
+            status: string;
+            approval_id: string;
+            payload_hash: string;
+            expires_at: string;
+            retry_header: string;
+          };
+        };
+      };
+
+      expect(pendingBody.error?.code).toBe(SCOPECHAIN_APPROVAL_PENDING_CODE);
+      expect(pendingBody.error?.data?.status).toBe('APPROVAL_PENDING');
+      const approvalId = pendingBody.error?.data?.approval_id ?? '';
+      const payloadHash = pendingBody.error?.data?.payload_hash ?? '';
+      const retryHeader = pendingBody.error?.data?.retry_header ?? '';
+      expect(approvalId).toMatch(/^apr_[0-9a-f]{24}$/);
+      expect(payloadHash).toBe(
+        canonicalizeToolPayload('issue_refund', refundArgs).payloadHash,
+      );
+      expect(retryHeader).toBe(SCOPECHAIN_APPROVAL_HEADER);
+      expect(pendingBody.error?.data?.expires_at).toBeTruthy();
+      expect(upstream.executions).toHaveLength(0);
+      expect(broker.getActiveListenerCount()).toBe(0);
+
+      // 2) Approve out-of-band via localhost broker endpoint
+      const approveResp = await fetch(
+        `${brokerUrl}/approvals/${approvalId}/decision`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${broker.getAuthToken()}`,
+          },
+          body: JSON.stringify({ decision: 'APPROVED', decided_by: 'oncall' }),
+        },
+      );
+      expect(approveResp.status).toBe(200);
+
+      // 3) Retry exact same payload with approval header -> succeeds ONCE
+      const retryResp = await fetch(proxyUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'mcp-protocol-version': MCP_PROTOCOL_VERSION,
+          'mcp-method': 'tools/call',
+          'mcp-name': 'issue_refund',
+          [retryHeader]: approvalId,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 202,
+          method: 'tools/call',
+          params: { name: 'issue_refund', arguments: refundArgs },
+        }),
+      });
+      expect(retryResp.status).toBe(200);
+      expect(retryResp.headers.get('x-scopechain-decision')).toBe('HITL_APPROVED');
+      const retryBody = (await retryResp.json()) as { result?: unknown };
+      expect(retryBody.result).toBeDefined();
+      expect(upstream.executions).toHaveLength(1);
+
+      // 4) Second retry of exact same approval fails atomically (max_calls=1)
+      const replayResp = await fetch(proxyUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'mcp-protocol-version': MCP_PROTOCOL_VERSION,
+          'mcp-method': 'tools/call',
+          'mcp-name': 'issue_refund',
+          [retryHeader]: approvalId,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 203,
+          method: 'tools/call',
+          params: { name: 'issue_refund', arguments: refundArgs },
+        }),
+      });
+      expect(replayResp.headers.get('x-scopechain-decision')).toBe(
+        'HITL_REPLAY_BLOCKED',
+      );
+      expect(upstream.executions).toHaveLength(1);
+
+      // 5) Client disconnect aborts pending HITL wait immediately with zero leaked listeners
+      const disconnectAbort = new AbortController();
+      setTimeout(() => disconnectAbort.abort(), 40);
+      await expect(
+        fetch(proxyUrl, {
+          method: 'POST',
+          signal: disconnectAbort.signal,
+          headers: {
+            'content-type': 'application/json',
+            'mcp-protocol-version': MCP_PROTOCOL_VERSION,
+            'mcp-method': 'tools/call',
+            'mcp-name': 'issue_refund',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 204,
+            method: 'tools/call',
+            params: { name: 'issue_refund', arguments: refundArgs },
+          }),
+        }),
+      ).rejects.toThrow();
+
+      await new Promise((r) => setTimeout(r, 60));
+      expect(broker.getActiveListenerCount()).toBe(0);
+      expect(ledger.verify().valid).toBe(true);
+    } finally {
+      await proxy.stop();
+      await upstream.close();
+      db.close();
+    }
+  });
+
+  it('rejects JSON-RPC batch arrays with HTTP 400 (-32600) and logs zero phantom ALLOW receipts', async () => {
+    const dir = makeTempDir();
+    const policy = loadPolicyFile(path.resolve(process.cwd(), 'policy.yaml'));
+    const db = openScopechainDatabase(path.join(dir, 'batch-reject.db'));
+    const keyPair = loadOrGenerateEd25519KeyPair(path.join(dir, 'keys'));
+    const ledger = new ReceiptLedger(db, keyPair);
+    const store = new HitlStore(db);
+    const broker = new HitlBroker({
+      store,
+      config: { ...policy.hitl, broker_port: 0 },
+      notifiers: [new TerminalHitlNotifier(() => {})],
+    });
+    const interceptor = new PolicyInterceptor({
+      policyEngine: new PolicyEngine(policy),
+      hitlBroker: broker,
+      ledger,
+    });
+
+    const upstream = await startMockMcpHttpServer(0);
+    const proxy = new StreamableHttpMcpProxy({
+      targetUrl: upstream.url,
+      host: '127.0.0.1',
+      port: 0,
+      interceptor,
+      hitlBroker: broker,
+    });
+
+    const proxyUrl = await proxy.start();
+    try {
+      const resp = await fetch(proxyUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'mcp-protocol-version': MCP_PROTOCOL_VERSION,
+          'mcp-method': 'tools/call',
+          'mcp-name': 'run_sql',
+        },
+        body: JSON.stringify([
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'run_sql', arguments: { query: 'SELECT 1' } },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'run_sql', arguments: { query: 'DROP TABLE users' } },
+          },
+        ]),
+      });
+
+      expect(resp.status).toBe(400);
+      const body = (await resp.json()) as { error?: { code: number; message: string } };
+      expect(body.error?.code).toBe(-32600);
+      expect(upstream.executions).toHaveLength(0);
+      expect(ledger.listReceipts()).toHaveLength(0);
+    } finally {
+      await proxy.stop();
+      await upstream.close();
+      db.close();
+    }
+  });
 });
 
-describe('Security: Ed25519 ledger tampering detection', () => {
+describe('Security: Localhost HITL broker authentication, CSRF, and Content-Type hardening', () => {
+  it('enforces Bearer auth (401), rejects Origin header (403), enforces application/json (415), keeps /health open, and authenticates CLI approve', async () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'broker-auth.db');
+    const keysDir = path.join(dir, 'keys');
+    const policy = loadPolicyFile(path.resolve(process.cwd(), 'policy.yaml'));
+    const db = openScopechainDatabase(dbPath);
+    const brokerToken = loadOrGenerateBrokerToken(keysDir);
+    const store = new HitlStore(db);
+    const broker = new HitlBroker({
+      store,
+      config: { ...policy.hitl, broker_port: 0 },
+      notifiers: [new TerminalHitlNotifier(() => {})],
+      authToken: brokerToken.token,
+    });
+
+    const brokerUrl = await broker.start();
+    try {
+      const pending = await broker.createApprovalRequest({
+        toolName: 'issue_refund',
+        arguments: { account: 'acct_8492', amount: 4500 },
+        traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+        matchedRule: 'refund-numeric-cap',
+        reason: 'amount > 500',
+      });
+
+      // GET /health remains unauthenticated
+      const healthResp = await fetch(`${brokerUrl}/health`);
+      expect(healthResp.status).toBe(200);
+
+      // (a) Unauthenticated POST /approvals/:id/decision -> 401
+      const unauthPost = await fetch(
+        `${brokerUrl}/approvals/${pending.approval_id}/decision`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ decision: 'APPROVED', decided_by: 'attacker' }),
+        },
+      );
+      expect(unauthPost.status).toBe(401);
+
+      // Wrong Bearer token -> 401
+      const wrongTokenPost = await fetch(
+        `${brokerUrl}/approvals/${pending.approval_id}/decision`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: 'Bearer wrong-token-value',
+          },
+          body: JSON.stringify({ decision: 'APPROVED', decided_by: 'attacker' }),
+        },
+      );
+      expect(wrongTokenPost.status).toBe(401);
+
+      // Unauthenticated GET /approvals/:id -> 401
+      const unauthGet = await fetch(
+        `${brokerUrl}/approvals/${pending.approval_id}`,
+      );
+      expect(unauthGet.status).toBe(401);
+
+      // (b) Cross-origin Origin header -> 403 (even with valid Bearer token)
+      const csrfResp = await fetch(
+        `${brokerUrl}/approvals/${pending.approval_id}/decision`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${brokerToken.token}`,
+            origin: 'https://evil.example',
+          },
+          body: JSON.stringify({ decision: 'APPROVED', decided_by: 'browser-csrf' }),
+        },
+      );
+      expect(csrfResp.status).toBe(403);
+
+      // (c) Non-JSON Content-Type -> 415
+      const badContentTypeResp = await fetch(
+        `${brokerUrl}/approvals/${pending.approval_id}/decision`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'text/plain',
+            authorization: `Bearer ${brokerToken.token}`,
+          },
+          body: JSON.stringify({ decision: 'APPROVED', decided_by: 'attacker' }),
+        },
+      );
+      expect(badContentTypeResp.status).toBe(415);
+
+      // Approval must still be PENDING after all rejected attempts
+      const authedGet = await fetch(
+        `${brokerUrl}/approvals/${pending.approval_id}`,
+        {
+          headers: { authorization: `Bearer ${brokerToken.token}` },
+        },
+      );
+      expect(authedGet.status).toBe(200);
+      const getBody = (await authedGet.json()) as { status: string };
+      expect(getBody.status).toBe('PENDING');
+
+      // CLI `scopechain approve` automatically reads <keys_dir>/broker.token and succeeds
+      const tsxCli = path.resolve(process.cwd(), 'node_modules/tsx/dist/cli.mjs');
+      const cliEntry = path.resolve(process.cwd(), 'src/cli.ts');
+      const cliApprove = await execFileAsync(process.execPath, [
+        tsxCli,
+        cliEntry,
+        'approve',
+        pending.approval_id,
+        '--broker-url',
+        brokerUrl,
+        '--keys',
+        keysDir,
+        '--db',
+        dbPath,
+        '--by',
+        'cli-operator',
+      ]);
+      expect(cliApprove.stdout).toContain(`APPROVED approval ${pending.approval_id}`);
+      expect(store.getApproval(pending.approval_id)?.status).toBe('APPROVED');
+    } finally {
+      await broker.stop();
+      db.close();
+    }
+  });
+});
+
+describe('Security: Ed25519 ledger tampering and detached checkpoint tail-truncation detection', () => {
   it('detects row mutation, hash forgery without private key, and row deletion', () => {
     const dir = makeTempDir();
     const db = openScopechainDatabase(path.join(dir, 'tamper.db'));
@@ -375,6 +803,137 @@ describe('Security: Ed25519 ledger tampering detection', () => {
 
     db.close();
   });
+
+  it('detects SQLite tail truncation and forged checkpoint signatures via detached signed checkpoints & CLI', async () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'checkpoint.db');
+    const keysDir = path.join(dir, 'keys');
+    const checkpointFile = path.join(dir, 'checkpoint.json');
+
+    const db = openScopechainDatabase(dbPath);
+    const keyPair = loadOrGenerateEd25519KeyPair(keysDir);
+    const ledger = new ReceiptLedger(db, keyPair);
+
+    for (let i = 1; i <= 3; i++) {
+      ledger.append({
+        traceparent: `00-4bf92f3577b34da6a3ce929d0e0e4736-000000000000000${i}-01`,
+        tool_name: 'run_sql',
+        payload_hash: String(i).repeat(64),
+        decision: i === 3 ? 'DENY' : 'ALLOW',
+        matched_rule: 'sql-readonly-guard',
+      });
+    }
+
+    const checkpoint = ledger.createCheckpoint();
+    expect(checkpoint.last_seq).toBe(3);
+    expect(checkpoint.public_key_fingerprint).toBe(keyPair.publicKeyFingerprint);
+
+    // Intact DB passes checkpoint verification
+    const okReport = verifyLedger(db, keyPair.publicKey, { checkpoint });
+    expect(okReport.valid).toBe(true);
+    expect(okReport.checkpointVerified).toBe(true);
+
+    // Tampered checkpoint signature fails with CHECKPOINT_MISMATCH
+    const tamperedSigCheckpoint = {
+      ...checkpoint,
+      signature: Buffer.from('forged-signature-bytes').toString('base64'),
+    };
+    const forgedCpReport = verifyLedger(db, keyPair.publicKey, {
+      checkpoint: tamperedSigCheckpoint,
+    });
+    expect(forgedCpReport.valid).toBe(false);
+    expect(
+      forgedCpReport.errors.some((e) => e.code === 'CHECKPOINT_MISMATCH'),
+    ).toBe(true);
+
+    // Export checkpoint via CLI before tail deletion
+    const tsxCli = path.resolve(process.cwd(), 'node_modules/tsx/dist/cli.mjs');
+    const cliEntry = path.resolve(process.cwd(), 'src/cli.ts');
+    db.close();
+
+    await execFileAsync(process.execPath, [
+      tsxCli,
+      cliEntry,
+      'checkpoint',
+      '--db',
+      dbPath,
+      '--keys',
+      keysDir,
+      '--out',
+      checkpointFile,
+    ]);
+    expect(fs.existsSync(checkpointFile)).toBe(true);
+
+    const cliOk = await execFileAsync(process.execPath, [
+      tsxCli,
+      cliEntry,
+      'verify-ledger',
+      '--db',
+      dbPath,
+      '--keys',
+      keysDir,
+      '--checkpoint',
+      checkpointFile,
+    ]);
+    expect(cliOk.stdout).toContain('checkpoint=VERIFIED');
+
+    // Delete tail row #3 directly in SQLite (tail truncation attack)
+    const truncDb = openScopechainDatabase(dbPath);
+    truncDb.prepare('DELETE FROM ledger_receipts WHERE seq = 3').run();
+
+    // Without checkpoint, rows 1..2 look internally consistent,
+    // WITH checkpoint, TRUNCATION_DETECTED is caught immediately!
+    const withoutCp = verifyLedger(truncDb, keyPair.publicKey);
+    expect(withoutCp.valid).toBe(true);
+
+    const withCp = verifyLedger(truncDb, keyPair.publicKey, { checkpoint });
+    expect(withCp.valid).toBe(false);
+    expect(withCp.checkpointVerified).toBe(false);
+    expect(withCp.errors.some((e) => e.code === 'TRUNCATION_DETECTED')).toBe(
+      true,
+    );
+    truncDb.close();
+
+    // CLI verify-ledger --checkpoint MUST exit non-zero on tail truncation
+    let cliExitCode = 0;
+    try {
+      await execFileAsync(process.execPath, [
+        tsxCli,
+        cliEntry,
+        'verify-ledger',
+        '--db',
+        dbPath,
+        '--keys',
+        keysDir,
+        '--checkpoint',
+        checkpointFile,
+      ]);
+    } catch (err) {
+      cliExitCode = (err as { code?: number }).code ?? 1;
+    }
+    expect(cliExitCode).not.toBe(0);
+
+    // (d) `scopechain checkpoint` MUST fail closed (exit non-zero, no keys generated)
+    // when pointed at an empty --keys directory
+    const emptyKeysDir = path.join(dir, 'empty-keys');
+    fs.mkdirSync(emptyKeysDir, { recursive: true });
+    let missingKeysExitCode = 0;
+    try {
+      await execFileAsync(process.execPath, [
+        tsxCli,
+        cliEntry,
+        'checkpoint',
+        '--db',
+        dbPath,
+        '--keys',
+        emptyKeysDir,
+      ]);
+    } catch (err) {
+      missingKeysExitCode = (err as { code?: number }).code ?? 1;
+    }
+    expect(missingKeysExitCode).not.toBe(0);
+    expect(fs.readdirSync(emptyKeysDir)).toEqual([]);
+  });
 });
 
 describe('Security: End-to-end MCP SDK v2 Client -> StdioMcpProxy -> MockMcpServer', () => {
@@ -416,7 +975,7 @@ describe('Security: End-to-end MCP SDK v2 Client -> StdioMcpProxy -> MockMcpServ
 
     const client = new Client({
       name: 'scopechain-security-test-client',
-      version: '1.0.0',
+      version: '0.1.0',
     });
     await client.connect(clientTransport);
 
@@ -465,7 +1024,10 @@ describe('Security: End-to-end MCP SDK v2 Client -> StdioMcpProxy -> MockMcpServ
         `${broker.getBaseUrl()}/approvals/${approvalId}/decision`,
         {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${broker.getAuthToken()}`,
+          },
           body: JSON.stringify({ decision: 'APPROVED', decided_by: 'e2e-human' }),
         },
       );
@@ -500,7 +1062,7 @@ describe('Security: End-to-end MCP SDK v2 Client -> StdioMcpProxy -> MockMcpServ
     const dir = makeTempDir();
     const dbPath = path.join(dir, 'wrap-subproc.db');
     const keysDir = path.join(dir, 'keys');
-    const tsxBin = path.resolve(process.cwd(), 'node_modules/.bin/tsx');
+    const tsxCli = path.resolve(process.cwd(), 'node_modules/tsx/dist/cli.mjs');
     const cliEntry = path.resolve(process.cwd(), 'src/cli.ts');
     const mockServerEntry = path.resolve(
       process.cwd(),
@@ -509,8 +1071,9 @@ describe('Security: End-to-end MCP SDK v2 Client -> StdioMcpProxy -> MockMcpServ
     const policyPath = path.resolve(process.cwd(), 'policy.yaml');
 
     const transport = new StdioClientTransport({
-      command: tsxBin,
+      command: process.execPath,
       args: [
+        tsxCli,
         cliEntry,
         'wrap',
         '--policy',
@@ -522,7 +1085,8 @@ describe('Security: End-to-end MCP SDK v2 Client -> StdioMcpProxy -> MockMcpServ
         '--broker-port',
         '0',
         '--',
-        tsxBin,
+        process.execPath,
+        tsxCli,
         mockServerEntry,
       ],
       stderr: 'pipe',
@@ -530,7 +1094,7 @@ describe('Security: End-to-end MCP SDK v2 Client -> StdioMcpProxy -> MockMcpServ
 
     const client = new Client({
       name: 'scopechain-subprocess-client',
-      version: '1.0.0',
+      version: '0.1.0',
     });
 
     await client.connect(transport);

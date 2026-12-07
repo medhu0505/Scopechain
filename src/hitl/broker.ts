@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -40,8 +41,15 @@ export interface AwaitApprovalOutcome {
   approved: boolean;
   approvalId: string;
   payloadHash: string;
+  expiresAt: number;
   consumeResult?: ApprovalConsumeResult;
-  status: 'APPROVED_AND_CONSUMED' | 'DENIED' | 'EXPIRED' | 'CONSUME_FAILED';
+  status:
+    | 'APPROVED_AND_CONSUMED'
+    | 'DENIED'
+    | 'EXPIRED'
+    | 'PENDING_TIMEOUT'
+    | 'ABORTED'
+    | 'CONSUME_FAILED';
   reason: string;
 }
 
@@ -49,18 +57,28 @@ export interface HitlBrokerOptions {
   store: HitlStore;
   config: HitlConfig;
   notifiers?: HitlNotifier[];
+  /** Bearer token protecting broker endpoints (defaults to SCOPECHAIN_BROKER_TOKEN or random 32-byte hex). */
+  authToken?: string;
 }
+
+type WaitResult =
+  | { kind: 'DECIDED'; record: ApprovalRecord }
+  | { kind: 'EXPIRED'; record: ApprovalRecord | null }
+  | { kind: 'WAIT_TIMEOUT'; record: ApprovalRecord }
+  | { kind: 'ABORTED' };
 
 function sendJson(
   res: http.ServerResponse,
   statusCode: number,
   body: Record<string, unknown>,
+  extraHeaders?: Record<string, string>,
 ): void {
   const serialized = JSON.stringify(body);
   res.writeHead(statusCode, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(serialized),
     'cache-control': 'no-store',
+    ...extraHeaders,
   });
   res.end(serialized);
 }
@@ -103,12 +121,14 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
  * - Exposes a tiny localhost approval endpoint (`POST /approvals/:id/decision`).
  * - Dispatches configured notifiers (terminal stderr / Slack webhook).
  * - Waits for human decision (via HTTP endpoint OR direct SQLite CLI update)
- *   and performs atomic single-use (`max_calls=1`) payload-bound consumption.
+ *   with support for client disconnect `AbortSignal` and bounded HTTP wait timeouts,
+ *   then performs atomic single-use (`max_calls=1`) payload-bound consumption.
  */
 export class HitlBroker {
   private readonly store: HitlStore;
   private readonly config: HitlConfig;
   private readonly notifiers: HitlNotifier[];
+  private readonly authToken: string;
   private readonly events = new EventEmitter();
   private server: http.Server | null = null;
   private boundPort: number | null = null;
@@ -117,6 +137,10 @@ export class HitlBroker {
     this.store = options.store;
     this.config = options.config;
     this.notifiers = options.notifiers ?? createHitlNotifiers(options.config);
+    const explicitToken = options.authToken?.trim();
+    const envToken = process.env['SCOPECHAIN_BROKER_TOKEN']?.trim();
+    this.authToken =
+      explicitToken || envToken || crypto.randomBytes(32).toString('hex');
   }
 
   public getBaseUrl(): string {
@@ -124,8 +148,28 @@ export class HitlBroker {
     return `http://${this.config.broker_host}:${port}`;
   }
 
+  public getAuthToken(): string {
+    return this.authToken;
+  }
+
   public getStore(): HitlStore {
     return this.store;
+  }
+
+  public getConfig(): HitlConfig {
+    return this.config;
+  }
+
+  /**
+   * Returns current number of active decision listeners (useful for leak verification).
+   */
+  public getActiveListenerCount(approvalId?: string): number {
+    if (approvalId) {
+      return this.events.listenerCount(`decision:${approvalId}`);
+    }
+    return this.events
+      .eventNames()
+      .reduce((acc, name) => acc + this.events.listenerCount(name), 0);
   }
 
   /**
@@ -230,29 +274,66 @@ export class HitlBroker {
 
   /**
    * Creates a pending approval, notifies humans, waits until approved/denied/expired,
-   * and atomically consumes the approval (`max_calls=1`) before returning.
+   * client disconnect (`signal`), or bounded `waitTimeoutMs`, and atomically consumes
+   * the approval (`max_calls=1`) before returning.
    */
   public async requestAndAwaitApproval(
     input: RequestApprovalInput,
     options?: {
       signal?: AbortSignal;
+      waitTimeoutMs?: number;
       onCreated?: (record: ApprovalRecord) => void;
     },
   ): Promise<AwaitApprovalOutcome> {
     const record = await this.createApprovalRequest(input);
     options?.onCreated?.(record);
 
-    const decided = await this.waitForDecision(
-      record.approval_id,
-      record.expires_at,
+    const waitOutcome = await this.waitForDecision(
+      record,
       options?.signal,
+      options?.waitTimeoutMs,
     );
 
-    if (!decided || decided.status === 'EXPIRED') {
+    if (waitOutcome.kind === 'ABORTED') {
       return {
         approved: false,
         approvalId: record.approval_id,
         payloadHash: record.payload_hash,
+        expiresAt: record.expires_at,
+        status: 'ABORTED',
+        reason: `Caller disconnected while waiting for approval "${record.approval_id}"`,
+      };
+    }
+
+    if (waitOutcome.kind === 'WAIT_TIMEOUT') {
+      return {
+        approved: false,
+        approvalId: record.approval_id,
+        payloadHash: record.payload_hash,
+        expiresAt: record.expires_at,
+        status: 'PENDING_TIMEOUT',
+        reason: `Approval "${record.approval_id}" is still pending after ${options?.waitTimeoutMs ?? this.config.http_wait_timeout_ms}ms; approve out-of-band and retry with approval header`,
+      };
+    }
+
+    if (waitOutcome.kind === 'EXPIRED') {
+      return {
+        approved: false,
+        approvalId: record.approval_id,
+        payloadHash: record.payload_hash,
+        expiresAt: record.expires_at,
+        status: 'EXPIRED',
+        reason: `Approval "${record.approval_id}" expired without human approval`,
+      };
+    }
+
+    const decided = waitOutcome.record;
+    if (decided.status === 'EXPIRED') {
+      return {
+        approved: false,
+        approvalId: record.approval_id,
+        payloadHash: record.payload_hash,
+        expiresAt: record.expires_at,
         status: 'EXPIRED',
         reason: `Approval "${record.approval_id}" expired without human approval`,
       };
@@ -263,6 +344,7 @@ export class HitlBroker {
         approved: false,
         approvalId: record.approval_id,
         payloadHash: record.payload_hash,
+        expiresAt: record.expires_at,
         status: 'DENIED',
         reason: `Approval "${record.approval_id}" was denied by ${decided.decided_by ?? 'operator'}`,
       };
@@ -283,6 +365,7 @@ export class HitlBroker {
         approved: false,
         approvalId: record.approval_id,
         payloadHash,
+        expiresAt: record.expires_at,
         consumeResult,
         status: 'CONSUME_FAILED',
         reason: consumeResult.reason,
@@ -293,6 +376,7 @@ export class HitlBroker {
       approved: true,
       approvalId: record.approval_id,
       payloadHash,
+      expiresAt: record.expires_at,
       consumeResult,
       status: 'APPROVED_AND_CONSUMED',
       reason: `Approval "${record.approval_id}" approved and atomically consumed`,
@@ -300,44 +384,59 @@ export class HitlBroker {
   }
 
   private async waitForDecision(
-    approvalId: string,
-    expiresAt: number,
+    initialRecord: ApprovalRecord,
     signal?: AbortSignal,
-  ): Promise<ApprovalRecord | null> {
+    waitTimeoutMs?: number,
+  ): Promise<WaitResult> {
+    const approvalId = initialRecord.approval_id;
+    const expiresAt = initialRecord.expires_at;
+
+    if (signal?.aborted) {
+      return { kind: 'ABORTED' };
+    }
+
     return new Promise((resolve) => {
       let settled = false;
+      let waitTimer: ReturnType<typeof setTimeout> | undefined;
 
-      const finish = (rec: ApprovalRecord | null): void => {
+      const finish = (outcome: WaitResult): void => {
         if (settled) return;
         settled = true;
         clearInterval(pollTimer);
         clearTimeout(expiryTimer);
+        if (waitTimer !== undefined) {
+          clearTimeout(waitTimer);
+        }
         this.events.off(`decision:${approvalId}`, onEvent);
         signal?.removeEventListener('abort', onAbort);
-        resolve(rec);
+        resolve(outcome);
       };
 
       const checkDb = (): void => {
+        if (signal?.aborted) {
+          finish({ kind: 'ABORTED' });
+          return;
+        }
         const current = this.store.getApproval(approvalId);
         if (!current) {
-          finish(null);
+          finish({ kind: 'EXPIRED', record: null });
           return;
         }
         if (current.status !== 'PENDING') {
-          finish(current);
+          finish({ kind: 'DECIDED', record: current });
           return;
         }
         if (Date.now() >= expiresAt) {
-          finish({ ...current, status: 'EXPIRED' });
+          finish({ kind: 'EXPIRED', record: { ...current, status: 'EXPIRED' } });
         }
       };
 
       const onEvent = (rec: ApprovalRecord): void => {
-        finish(rec);
+        finish({ kind: 'DECIDED', record: rec });
       };
 
       const onAbort = (): void => {
-        finish(null);
+        finish({ kind: 'ABORTED' });
       };
 
       this.events.on(`decision:${approvalId}`, onEvent);
@@ -346,13 +445,46 @@ export class HitlBroker {
       const pollTimer = setInterval(checkDb, this.config.poll_interval_ms);
       pollTimer.unref?.();
 
-      const remainingMs = Math.max(0, expiresAt - Date.now()) + 25;
-      const expiryTimer = setTimeout(checkDb, remainingMs);
+      const remainingTtlMs = Math.max(0, expiresAt - Date.now()) + 25;
+      const expiryTimer = setTimeout(checkDb, remainingTtlMs);
       expiryTimer.unref?.();
+
+      if (waitTimeoutMs !== undefined && waitTimeoutMs > 0) {
+        waitTimer = setTimeout(() => {
+          const current = this.store.getApproval(approvalId);
+          if (current && current.status !== 'PENDING') {
+            finish({ kind: 'DECIDED', record: current });
+            return;
+          }
+          if (Date.now() >= expiresAt) {
+            finish({ kind: 'EXPIRED', record: current ?? initialRecord });
+            return;
+          }
+          finish({ kind: 'WAIT_TIMEOUT', record: current ?? initialRecord });
+        }, waitTimeoutMs);
+        waitTimer.unref?.();
+      }
 
       // Immediate check in case approval was decided synchronously
       checkDb();
     });
+  }
+
+  private isAuthorized(req: http.IncomingMessage): boolean {
+    const rawHeader = req.headers['authorization'];
+    if (typeof rawHeader !== 'string') {
+      return false;
+    }
+    const match = /^Bearer\s+(\S+)$/i.exec(rawHeader.trim());
+    if (!match || !match[1]) {
+      return false;
+    }
+    const provided = Buffer.from(match[1], 'utf8');
+    const expected = Buffer.from(this.authToken, 'utf8');
+    if (provided.length !== expected.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(provided, expected);
   }
 
   private async handleHttpRequest(
@@ -371,6 +503,35 @@ export class HitlBroker {
 
     const decisionMatch = /^\/approvals\/([^/]+)\/decision$/.exec(pathname);
     if (method === 'POST' && decisionMatch) {
+      if (req.headers['origin'] !== undefined) {
+        sendJson(res, 403, {
+          error: 'Forbidden: cross-origin requests are not permitted on HITL broker',
+        });
+        return;
+      }
+
+      if (!this.isAuthorized(req)) {
+        sendJson(
+          res,
+          401,
+          { error: 'Unauthorized: valid Authorization: Bearer token required' },
+          { 'www-authenticate': 'Bearer realm="scopechain-hitl-broker"' },
+        );
+        return;
+      }
+
+      const rawContentType = req.headers['content-type'];
+      const mediaType =
+        typeof rawContentType === 'string'
+          ? (rawContentType.split(';')[0]?.trim().toLowerCase() ?? '')
+          : '';
+      if (mediaType !== 'application/json') {
+        sendJson(res, 415, {
+          error: 'Unsupported Media Type: Content-Type must be application/json',
+        });
+        return;
+      }
+
       const approvalId = decisionMatch[1] ?? '';
       if (!APPROVAL_ID_REGEX.test(approvalId)) {
         sendJson(res, 400, { error: 'Invalid approval_id format' });
@@ -422,6 +583,16 @@ export class HitlBroker {
 
     const getMatch = /^\/approvals\/([^/]+)$/.exec(pathname);
     if (method === 'GET' && getMatch) {
+      if (!this.isAuthorized(req)) {
+        sendJson(
+          res,
+          401,
+          { error: 'Unauthorized: valid Authorization: Bearer token required' },
+          { 'www-authenticate': 'Bearer realm="scopechain-hitl-broker"' },
+        );
+        return;
+      }
+
       const approvalId = getMatch[1] ?? '';
       if (!APPROVAL_ID_REGEX.test(approvalId)) {
         sendJson(res, 400, { error: 'Invalid approval_id format' });
