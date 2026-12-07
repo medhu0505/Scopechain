@@ -1,0 +1,89 @@
+# scopechain v1.0 runtime policy configuration
+# All authorization verdicts are computed deterministically from this local file.
+# Untrusted MCP tool annotations (e.g., readOnlyHint, destructiveHint) are ignored.
+version: "1"
+
+# Fail-closed default verdict when no policy rule matches an incoming tool call
+default_action: DENY
+
+# Local SQLite database for atomic HITL replay protection and Ed25519 receipt chaining
+storage:
+  sqlite_path: "~/.scopechain/scopechain.db"
+
+# Payload-bound Human-in-the-Loop (HITL) broker settings
+hitl:
+  approval_ttl_seconds: 300
+  poll_interval_ms: 250
+  broker_host: "127.0.0.1"
+  broker_port: 4141
+  notifiers:
+    terminal:
+      enabled: true
+    slack:
+      enabled: false
+      webhook_url_env: "SCOPECHAIN_SLACK_WEBHOOK_URL"
+
+# Tamper-evident Ed25519 receipt ledger settings
+ledger:
+  keys_dir: "~/.scopechain/keys"
+
+# Deterministic rules evaluated top-to-bottom for matching tool names.
+# Most restrictive verdict across matching rules wins: DENY > REQUIRE_APPROVAL > ALLOW.
+rules:
+  - id: "sql-readonly-guard"
+    description: "Parse SQL AST and block DROP, DELETE, UPDATE, INSERT, ALTER, TRUNCATE, or multi-statement queries"
+    tools: ["run_sql", "query_db", "execute_sql"]
+    evaluator: "sql_readonly"
+    on_violation: "DENY"
+    on_pass: "ALLOW"
+    config:
+      argument: "query"
+      dialect: "postgresql"
+      allow_multi_statement: false
+      allowed_statements: ["select"]
+
+  - id: "refund-numeric-cap"
+    description: "Require payload-bound HITL approval for refunds over 500 and hard-deny over 50000"
+    tools: ["issue_refund", "create_payout"]
+    evaluator: "numeric_cap"
+    on_violation: "REQUIRE_APPROVAL"
+    on_pass: "ALLOW"
+    config:
+      argument: "amount"
+      max_allow: 500
+      hard_deny_above: 50000
+      reject_negative_or_nan: true
+
+  - id: "webhook-egress-allowlist"
+    description: "Block outbound webhook URLs whose hostname is not explicitly allowlisted or targets private networks"
+    tools: ["send_webhook", "http_request", "fetch_url"]
+    evaluator: "path_and_egress_guard"
+    on_violation: "DENY"
+    on_pass: "ALLOW"
+    config:
+      url_arguments: ["url", "endpoint", "webhook_url"]
+      allowed_domains:
+        - "hooks.slack.com"
+        - "api.stripe.com"
+        - "webhooks.internal.example"
+      allow_subdomains: false
+      allowed_schemes: ["https"]
+      block_private_ips: true
+
+  - id: "filesystem-sensitive-path-guard"
+    description: "Block access to SSH keys, .env secrets, /etc/passwd, scopechain keys, and path traversal"
+    tools: ["read_file", "write_file", "list_directory", "delete_file"]
+    evaluator: "path_and_egress_guard"
+    on_violation: "DENY"
+    on_pass: "ALLOW"
+    config:
+      path_arguments: ["path", "file_path", "target_path"]
+      blocked_path_patterns:
+        - "~/.ssh"
+        - ".ssh/"
+        - ".env"
+        - "/etc/passwd"
+        - "/etc/shadow"
+        - ".aws/credentials"
+        - ".scopechain/keys"
+      block_traversal: true

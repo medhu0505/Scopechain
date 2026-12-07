@@ -1,0 +1,6 @@
+{
+  "name": "scopechain",
+  "description": "Drop-in MCP runtime policy and payload-bound HITL enforcement proxy with tamper-evident Ed25519 receipts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
