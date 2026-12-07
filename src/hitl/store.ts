@@ -122,6 +122,16 @@ export class HitlStore {
   }
 
   /**
+   * Lists recent approval history ordered newest first.
+   */
+  public listRecentApprovals(limit = 100): ApprovalRecord[] {
+    const safeLimit = Number.isInteger(limit) ? Math.min(500, Math.max(1, limit)) : 100;
+    return this.db
+      .prepare('SELECT * FROM hitl_approvals ORDER BY created_at DESC LIMIT ?')
+      .all(safeLimit) as ApprovalRecord[];
+  }
+
+  /**
    * Atomically transitions a `PENDING` approval to `APPROVED` or `DENIED`.
    */
   public decideApproval(

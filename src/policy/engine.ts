@@ -55,6 +55,10 @@ export class PolicyEngine {
     return this.policy;
   }
 
+  public replacePolicy(policy: PolicyConfig): void {
+    Object.assign(this.policy, policy);
+  }
+
   /**
    * Evaluates all rules matching `ctx.toolName`.
    * Precedence across multiple matching rules is fail-closed:
