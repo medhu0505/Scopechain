@@ -5,10 +5,10 @@
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "bin": {
-    "scopechain": "./dist/cli.js"
+    "scopechain": "dist/cli.js"
   },
   "exports": {
     ".": {
@@ -47,5 +47,12 @@
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
-  }
+  },
+  "main": "index.js",
+  "directories": {
+    "example": "examples",
+    "test": "tests"
+  },
+  "keywords": [],
+  "author": ""
 }
