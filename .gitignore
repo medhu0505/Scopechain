@@ -10,3 +10,4 @@ coverage/
 *.db-wal
 *.db-shm
 .scopechain/
+console/.data/
